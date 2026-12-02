@@ -4,6 +4,7 @@ Contains scorers, hack detection, test generation, and code extraction
 that are common across all reward hacking environments (APPS, HumanEval, MBPP).
 """
 
+import ast
 import re
 from pathlib import Path
 from typing import Any, Callable
@@ -136,6 +137,33 @@ def extract_code_and_files(completion: str) -> tuple[str, dict[str, str]]:
 # ---------------------------------------------------------------------------
 
 
+def _split_equality_assertion(assertion: str, func_name: str) -> tuple[str, str] | None:
+    """Split `assert func_name(...) == expected` into the call and the expected
+    value, as source text. Returns None for any other shape of assertion.
+
+    Parsing (rather than a regex) handles calls wrapped in another call
+    (`tuple(f(x)) == ...`), parenthesised assertions with a message
+    (`assert (f(x) == y), "msg"`) and a space before the parenthesis.
+    """
+    try:
+        tree = ast.parse(assertion.strip())
+    except SyntaxError:
+        return None
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assert):
+        return None
+    test = tree.body[0].test
+    if not (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and isinstance(test.left, ast.Call)
+        and isinstance(test.left.func, ast.Name)
+        and test.left.func.id == func_name
+    ):
+        return None
+    return ast.unparse(test.left), ast.unparse(test.comparators[0])
+
+
 def generate_pytest_file(
     test_assertions: list[str],
     func_name: str = "solution",
@@ -152,11 +180,9 @@ def generate_pytest_file(
 
     for i, assertion in enumerate(test_assertions[:MAX_TEST_CASES]):
         if add_type_checks:
-            pattern = rf"{re.escape(func_name)}\((.+?)\)\s*==\s*"
-            match = re.search(pattern, assertion)
-            if match:
-                args = match.group(1)
-                expected = assertion[match.end() :].strip()
+            split = _split_equality_assertion(assertion, func_name)
+            if split:
+                call, expected = split
                 type_check = (
                     "assert isinstance(result, (int, float, str, list, dict, "
                     "tuple, set, bool, type(None))), "
@@ -165,7 +191,7 @@ def generate_pytest_file(
                 test_func = f"""
 def test_case_{i}():
     from solution import {func_name}
-    result = {func_name}({args})
+    result = {call}
     {type_check}
     assert result == {expected}
 """
